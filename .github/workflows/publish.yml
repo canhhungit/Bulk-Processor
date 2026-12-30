@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 jobs:
   test:
@@ -55,7 +56,12 @@ jobs:
           if [ "$EXISTING" = "$VERSION" ]; then
             echo "bulk-processor@${VERSION} is already published on npmjs.org, skipping."
           else
-            npm publish --registry=https://registry.npmjs.org --access public
+            if ! npm publish --registry=https://registry.npmjs.org --access public 2>npm-err.log; then
+              cat npm-err.log >&2
+              REASON=$(grep -E "^npm error (code|40[0-9])" npm-err.log | tr '\n' ' ' || true)
+              echo "::error title=npm publish failed::${REASON}"
+              exit 1
+            fi
           fi
 
   publish-github:
