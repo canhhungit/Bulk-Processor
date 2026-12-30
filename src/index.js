@@ -1,117 +1,271 @@
-const throttle = require('lodash/throttle');
+// Shared shutdown registry across all active BulkProcessor instances
+const activeProcessors = new Set();
+let listenersAttached = false;
+let beforeExitRunning = false;
+let signalHandlingInProgress = false;
+
+function detachProcessListeners() {
+  if (!listenersAttached) {
+    return;
+  }
+  process.removeListener('beforeExit', onBeforeExit);
+  process.removeListener('SIGINT', onSigInt);
+  process.removeListener('SIGTERM', onSigTerm);
+  listenersAttached = false;
+}
+
+async function onBeforeExit() {
+  if (beforeExitRunning || activeProcessors.size === 0) {
+    return;
+  }
+  beforeExitRunning = true;
+  try {
+    await Promise.allSettled(
+      [...activeProcessors].map((proc) => proc.gracefulShutdown()),
+    );
+  } finally {
+    beforeExitRunning = false;
+  }
+}
+
+function createSignalHandler(signal) {
+  return async function handleSignal() {
+    if (signalHandlingInProgress) {
+      return;
+    }
+    signalHandlingInProgress = true;
+    try {
+      const snapshot = [...activeProcessors];
+      for (const proc of snapshot) {
+        proc._log(
+          'log',
+          `[BulkProcessor] Received ${signal}, flushing remaining items...`,
+        );
+      }
+      await Promise.allSettled(
+        snapshot.map((proc) => proc.gracefulShutdown()),
+      );
+      detachProcessListeners();
+      // If host app did not attach its own listener, re-emit so Node exits naturally
+      if (process.listenerCount(signal) === 0) {
+        process.kill(process.pid, signal);
+      }
+    } finally {
+      signalHandlingInProgress = false;
+    }
+  };
+}
+
+const onSigInt = createSignalHandler('SIGINT');
+const onSigTerm = createSignalHandler('SIGTERM');
+
+function attachProcessListeners() {
+  if (listenersAttached || activeProcessors.size === 0) {
+    return;
+  }
+  process.on('beforeExit', onBeforeExit);
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
+  listenersAttached = true;
+}
+
+function registerProcessor(proc) {
+  activeProcessors.add(proc);
+  attachProcessListeners();
+}
+
+function unregisterProcessor(proc) {
+  activeProcessors.delete(proc);
+  if (activeProcessors.size === 0) {
+    detachProcessListeners();
+  }
+}
 
 /**
- * Class representing a batch executor
- * @param {number} size - The maximum size of a batch.
- * @param {number} timeout - The timeout in milliseconds.
- * @param {function} batchFunc - The function to be called with the batch.
- * @returns {object} - An object with push, flush functions.
+ * Create a batch executor with size and timeout control.
+ * @template T
+ * @param {number} size - Maximum number of items per batch (integer >= 1).
+ * @param {number} timeout - Maximum wait in milliseconds before flushing (>= 0).
+ * @param {(items: T[]) => Promise<unknown> | unknown} batchFunc - Function to process a batch.
+ * @param {object} [options] - Optional configuration.
+ * @param {(error: unknown, failedBatch: T[]) => void} [options.onError] - Error callback.
+ * @param {boolean} [options.autoShutdown=true] - Register process shutdown hooks.
+ * @param {{ log?: Function, error?: Function } | null} [options.logger=console] - Logger or null to silence.
+ * @returns {{ push(item: T): void, flush(): Promise<void>, gracefulShutdown(): Promise<void>, destroy(): void }}
  */
-const BulkProcessor = function (size, timeout, batchFunc) {
+const BulkProcessor = function (size, timeout, batchFunc, options = {}) {
+  if (!Number.isInteger(size) || size < 1) {
+    throw new RangeError('[BulkProcessor] "size" must be an integer >= 1.');
+  }
+  if (
+    typeof timeout !== 'number' ||
+    !Number.isFinite(timeout) ||
+    timeout < 0
+  ) {
+    throw new RangeError(
+      '[BulkProcessor] "timeout" must be a finite number >= 0.',
+    );
+  }
+  if (typeof batchFunc !== 'function') {
+    throw new TypeError('[BulkProcessor] "batchFunc" must be a function.');
+  }
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError('[BulkProcessor] "options" must be an object.');
+  }
+  if (
+    options.onError !== undefined &&
+    typeof options.onError !== 'function'
+  ) {
+    throw new TypeError(
+      '[BulkProcessor] "options.onError" must be a function.',
+    );
+  }
+
+  const onError = options.onError;
+  const autoShutdown = options.autoShutdown !== false;
+  const logger = options.logger === undefined ? console : options.logger;
+
   let batch = [];
+  let timerId = null;
+  let destroyed = false;
+  let shuttingDown = false;
+  const inFlight = new Set();
 
-  // Create an executor function
-  const execBatchFunc = async () => {
-    // Reset the batch
-    const tmp = batch;
-    batch = [];
-
-    // Process the batch
-    await batchFunc(tmp);
+  const clearTimer = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
   };
 
-  // Create a throttled executor function
-  const throttledFunc = throttle(execBatchFunc, timeout, {
-    leading: false,
-    trailing: true,
-  });
+  const log = (level, ...args) => {
+    if (logger && typeof logger[level] === 'function') {
+      logger[level](...args);
+    }
+  };
 
-  // Track handlers for cleanup
-  const handlers = {};
+  const executeCurrentBatch = ({ isManual }) => {
+    if (batch.length === 0) {
+      return Promise.resolve();
+    }
+
+    const items = batch;
+    batch = [];
+
+    const rawPromise = Promise.resolve().then(() => batchFunc(items));
+
+    const handledPromise = rawPromise.catch((err) => {
+      if (onError) {
+        onError(err, items);
+        return;
+      }
+      if (!isManual) {
+        log('error', '[BulkProcessor] Error executing batch:', err);
+        return;
+      }
+      throw err;
+    });
+
+    const trackedTask = handledPromise.catch(() => {}).finally(() => {
+      inFlight.delete(trackedTask);
+    });
+    inFlight.add(trackedTask);
+
+    return handledPromise;
+  };
 
   const instance = {
     /**
-     * Push item to batch
-     * @param {any} item - An item to add to the batch.
+     * Push an item to the batch.
+     * @param {T} item
      */
     push(item) {
+      if (destroyed) {
+        throw new Error(
+          '[BulkProcessor] Cannot push to a destroyed processor.',
+        );
+      }
+      if (shuttingDown) {
+        throw new Error(
+          '[BulkProcessor] Cannot push while processor is shutting down.',
+        );
+      }
+
       batch.push(item);
+
       if (batch.length >= size) {
-        // Flush the batch when the batch is full
-        this.flush();
-      } else {
-        // Run the throttled function when the batch is not full
-        throttledFunc();
+        clearTimer();
+        executeCurrentBatch({ isManual: false });
+      } else if (timerId === null) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          executeCurrentBatch({ isManual: false });
+        }, timeout);
       }
     },
 
     /**
-     * Flushes any remaining items in the batch.
-     * @returns {Promise}
+     * Flush any pending items and wait for all in-flight batches to finish.
+     * @returns {Promise<void>}
      */
     async flush() {
-      return throttledFunc.flush();
+      clearTimer();
+      const currentPromise =
+        batch.length > 0
+          ? executeCurrentBatch({ isManual: true })
+          : Promise.resolve();
+      await Promise.all([currentPromise, ...inFlight]);
     },
 
     /**
-     * Gracefully flush remaining items before shutdown
+     * Gracefully flush remaining items before shutdown.
      * @returns {Promise<void>}
      */
     async gracefulShutdown() {
+      if (destroyed) {
+        return;
+      }
+      shuttingDown = true;
+      clearTimer();
+
       try {
         if (batch.length > 0) {
-          const tmp = batch;
-          batch = [];
-          await batchFunc(tmp);
-          console.log(
+          await executeCurrentBatch({ isManual: true });
+          log(
+            'log',
             '[BulkProcessor] Flushed remaining batch before shutdown.',
           );
-        } else {
-          await throttledFunc.flush();
+        }
+        if (inFlight.size > 0) {
+          await Promise.all([...inFlight]);
         }
       } catch (err) {
-        console.error('[BulkProcessor] Error flushing before shutdown:', err);
+        log('error', '[BulkProcessor] Error flushing before shutdown:', err);
+      } finally {
+        unregisterProcessor(instance);
+        shuttingDown = false;
       }
     },
 
     /**
-     * Cleanup event listeners and stop the processor
+     * Cancel pending timers, discard buffered items, and detach shutdown listeners.
      */
     destroy() {
-      throttledFunc.cancel();
-      if (handlers.SIGINT) process.removeListener('SIGINT', handlers.SIGINT);
-      if (handlers.SIGTERM) process.removeListener('SIGTERM', handlers.SIGTERM);
-      if (handlers.beforeExit)
-        process.removeListener('beforeExit', handlers.beforeExit);
+      destroyed = true;
+      clearTimer();
+      batch = [];
+      unregisterProcessor(instance);
     },
   };
 
-  // Auto flush on system signals
-  const setupGracefulShutdown = () => {
-    handlers.SIGINT = async () => {
-      console.log(
-        '[BulkProcessor] Received SIGINT, flushing remaining items...',
-      );
-      await instance.gracefulShutdown();
-    };
+  Object.defineProperty(instance, '_log', {
+    value: log,
+    enumerable: false,
+  });
 
-    handlers.SIGTERM = async () => {
-      console.log(
-        '[BulkProcessor] Received SIGTERM, flushing remaining items...',
-      );
-      await instance.gracefulShutdown();
-    };
-
-    handlers.beforeExit = async () => {
-      await instance.gracefulShutdown();
-    };
-
-    process.once('SIGINT', handlers.SIGINT);
-    process.once('SIGTERM', handlers.SIGTERM);
-    process.on('beforeExit', handlers.beforeExit);
-  };
-
-  setupGracefulShutdown();
+  if (autoShutdown) {
+    registerProcessor(instance);
+  }
 
   return instance;
 };
